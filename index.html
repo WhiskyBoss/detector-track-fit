@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>探測器徑跡重建 Detector Track Fitting — Kalman 濾波</title>
+<style>
+:root{--bg:#0b1020;--panel:#141b31;--panel2:#1a2340;--ink:#e8ecf8;--muted:#9aa7c7;--acc:#ffb347;--acc2:#4dd0e1;--good:#7ee787;--bad:#ff7b72;--line:#2a3560}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"PingFang TC","Microsoft JhengHei",sans-serif;background:radial-gradient(1000px 500px at 80% -10%,#23305e,var(--bg));color:var(--ink);line-height:1.55}
+header{padding:22px 16px 6px;max-width:1120px;margin:auto}h1{margin:0;font-size:clamp(22px,4.5vw,34px)}h1 .en{color:var(--acc);font-size:.62em;display:block;letter-spacing:.04em}
+.sub{color:var(--muted);max-width:76ch}main{max-width:1120px;margin:auto;padding:12px 16px 28px;display:grid;gap:14px}
+.grid{display:grid;grid-template-columns:1fr;gap:14px}@media(min-width:880px){.grid{grid-template-columns:340px 1fr}}
+.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:14px;padding:16px;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+.card h2{margin:0 0 10px;font-size:17px;color:var(--acc2)}
+label{display:block;font-size:13px;color:var(--muted);margin:10px 0 2px}label b{color:var(--ink);float:right;font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:var(--acc)}select,input[type=number]{width:100%;padding:7px;border-radius:8px;border:1px solid var(--line);background:#0e1530;color:var(--ink)}
+.row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1}
+button{cursor:pointer;border:1px solid var(--line);background:#22305e;color:var(--ink);border-radius:9px;padding:8px 10px;font-size:13px}button:hover{background:#2b3d75}button.on{background:var(--acc);color:#231600;font-weight:700;border-color:var(--acc)}
+canvas{width:100%;height:auto;display:block;background:#0a0f22;border:1px solid var(--line);border-radius:10px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.stat{background:#0e1530;border:1px solid var(--line);border-radius:10px;padding:10px}.stat .k{font-size:12px;color:var(--muted)}.stat .v{font-size:19px;font-weight:700;font-variant-numeric:tabular-nums}.stat .t{font-size:12px;color:var(--muted)}
+table{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums}th,td{padding:5px 6px;border-bottom:1px solid var(--line);text-align:right}th{color:var(--muted);font-weight:600}td:first-child,th:first-child{text-align:left}
+.scroll{overflow-x:auto}.note{font-size:13px;color:var(--muted)}code{color:var(--acc2)}
+footer{max-width:1120px;margin:auto;padding:0 16px 30px;color:var(--muted);font-size:12.5px}
+.legend{font-size:12.5px;color:var(--muted)}.dot{display:inline-block;width:10px;height:10px;border-radius:50%;vertical-align:-1px;margin:0 3px 0 10px}
+</style>
+</head>
+<body>
+<header>
+<h1>探測器徑跡重建<span class="en">DETECTOR TRACK FITTING · KALMAN FILTER</span></h1>
+<p class="sub">帶電粒子在螺線管磁場（<b>B</b> 沿 z 軸）中走圓弧，穿過多層矽探測器留下帶噪聲的擊中點（hit）。
+本頁以三擊中點種子（triplet seed）起始，用迭代擴展 Kalman 濾波（extended Kalman filter）逐層更新徑跡參數
+（碰撞參數 d<sub>0</sub>、方向 φ<sub>0</sub>、曲率 κ），再由 κ 反推橫動量 p<sub>T</sub> = 0.3·B/|κ|。</p>
+</header>
+<main>
+<div class="grid">
+<section class="card">
+<h2>真實徑跡與探測器</h2>
+<div class="row">
+<button data-preset="muon">10 GeV μ 子</button>
+<button data-preset="soft">1 GeV π 介子</button>
+<button data-preset="displaced">位移頂點</button>
+<button data-preset="stiff">100 GeV 硬徑跡</button>
+</div>
+<label>橫動量 p<sub>T</sub> <b id="v-pT"></b></label>
+<input id="pT" type="range" min="-0.3" max="2" step="0.01" value="1">
+<label>磁場 B <b id="v-B"></b></label>
+<input id="B" type="range" min="0.5" max="4" step="0.1" value="2">
+<label>電荷 q <b id="v-q"></b></label>
+<div class="row"><button id="qPlus">q = +1</button><button id="qMinus" class="on">q = −1</button></div>
+<label>碰撞參數 d<sub>0</sub> <b id="v-d0"></b></label>
+<input id="d0" type="range" min="-2" max="2" step="0.05" value="0.3">
+<label>初始方向 φ<sub>0</sub> <b id="v-phi"></b></label>
+<input id="phi" type="range" min="-180" max="180" step="1" value="35">
+<label>矽層數 <b id="v-n"></b></label>
+<input id="n" type="range" min="5" max="16" step="1" value="12">
+<label>擊中解析度 σ<sub>hit</sub> <b id="v-sig"></b></label>
+<input id="sig" type="range" min="5" max="100" step="1" value="20">
+<label>每層物質量 x/X<sub>0</sub>（多重散射）<b id="v-mat"></b></label>
+<input id="mat" type="range" min="0" max="5" step="0.1" value="1">
+<label>隨機種子 seed</label>
+<div class="row"><input id="seed" type="number" value="42"><button id="reseed">換一組噪聲</button></div>
+<p class="note">量測量為每層的方位角 φ，σ<sub>φ</sub> = σ<sub>hit</sub>/r。多重散射以 Highland 公式估計
+θ<sub>0</sub> ≈ 13.6 MeV/(p<sub>T</sub>)·√(x/X<sub>0</sub>)，作為過程噪聲 Q 加入濾波（近似／教學模型）。</p>
+</section>
+<section class="card">
+<h2>橫平面俯視圖（x–y）</h2>
+<canvas id="cv" width="720" height="560"></canvas>
+<p class="legend"><span class="dot" style="background:#4dd0e1"></span>真實徑跡
+<span class="dot" style="background:#ffb347"></span>Kalman 擬合徑跡
+<span class="dot" style="background:#ff7b72"></span>量測擊中點（誤差棒放大示意）
+灰圈為矽層，十字為束流軸。曲率在圖上為真實比例；高 p<sub>T</sub> 時弧線近乎直線正是量測困難所在。</p>
+</section>
+</div>
+
+<section class="card"><h2>擬合結果 vs 真值</h2><div class="stats" id="stats"></div>
+<p class="note" id="verdict"></p></section>
+
+<div class="grid">
+<section class="card"><h2>逐層殘差與 pull</h2>
+<canvas id="cvRes" width="640" height="300"></canvas>
+<p class="note">殘差 = 量測 φ − 擬合預測 φ（換算為切向 μm）；pull = 殘差/σ。pull 應約為標準常態分布，
+|pull| ≳ 3 的層可能有異常擊中或散射。χ² 由 Kalman innovation 計算，χ²/dof ≈ 1 表示誤差（含多重散射）模型與資料一致；低 pT 時殘差可大於 σhit，因為真實徑跡在每層有散射折角。</p></section>
+<section class="card"><h2>逐層擊中表</h2><div class="scroll"><table id="tbl">
+<thead><tr><th>層</th><th>r (m)</th><th>殘差 (μm)</th><th>pull</th><th>更新後 σ<sub>κ</sub>/|κ|</th></tr></thead><tbody></tbody></table></div>
+<p class="note">最右欄是 Kalman 濾波第一趟逐層更新後，曲率相對不確定度的收縮過程——外層擊中對曲率（力臂最長）貢獻最大。</p></section>
+</div>
+
+<section class="card"><h2>原理速記</h2>
+<p class="note">均勻 B 場中橫平面軌跡是半徑 R = p<sub>T</sub>/(0.3 B) 的圓（p<sub>T</sub> 以 GeV/c、B 以 T、R 以 m 計）。
+徑跡以最近接近點參數化（d<sub>0</sub>、φ<sub>0</sub>、帶符號曲率 κ = q/R），位置
+<code>P(s) = P0 + sin(κs)/κ · t̂ + (1−cos κs)/κ · n̂</code>。
+Kalman 濾波的狀態取在每層探測器表面上：<code>x = (φ, ψ, κ)</code>（擊中方位角、運動方向角、曲率）——
+這正是真實實驗重建軟體的做法。層間傳播是精確圓幾何（Jacobian 以有限差分求得），
+多重散射在每層給方向 ψ 一個隨機折角，作為過程噪聲 Q 加入協方差；
+量測為 φ（H = (1,0,0)），以 Kalman 增益 <code>K = PHᵀ(HPHᵀ+R)⁻¹</code> 逐層更新，
+整趟迭代數次至收斂，最後把狀態與協方差換回 (d<sub>0</sub>, φ<sub>0</sub>, κ)。
+生成擊中時也真的在每層施加散射折角，所以低 p<sub>T</sub> 的真實徑跡是分段圓弧。
+σ(p<sub>T</sub>)/p<sub>T</sub> = σ(κ)/|κ|，所以 p<sub>T</sub> 越高、弧越直，相對動量解析度越差；
+d<sub>0</sub> 解析度則主要由最內層半徑與擊中解析度決定——這正是重味物理（b 標記）依賴像素探測器的原因。
+本頁只做橫平面（2D）擬合，未含 z 方向、能量損失與非均勻磁場（教學模型）。</p></section>
+</main>
+<footer>免責聲明：本網站為非營利教育用途，內容為教學模型與近似示意（2D 橫平面、均勻磁場、簡化多重散射），
+不代表任何真實實驗的探測器效能或重建軟體結果。Disclaimer: non-profit educational use only; simplified teaching model.</footer>
+
+<script>
+'use strict';
+/* ---------- seeded RNG ---------- */
+function createRng(seed){let a=(seed>>>0)||1;return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function gauss(rng){let u=0,v=0;while(u===0)u=rng();while(v===0)v=rng();return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v);}
+const wrapPi=a=>{while(a>Math.PI)a-=2*Math.PI;while(a<=-Math.PI)a+=2*Math.PI;return a;};
+
+/* ---------- track geometry: state {d0[m], phi0[rad], kappa[1/m]} ---------- */
+function trackPoint(st,s){
+  const t=[Math.cos(st.phi0),Math.sin(st.phi0)],n=[-Math.sin(st.phi0),Math.cos(st.phi0)];
+  const P0=[st.d0*n[0],st.d0*n[1]];
+  if(Math.abs(st.kappa)<1e-12)return[P0[0]+s*t[0],P0[1]+s*t[1]];
+  const a=Math.sin(st.kappa*s)/st.kappa,b=(1-Math.cos(st.kappa*s))/st.kappa;
+  return[P0[0]+a*t[0]+b*n[0],P0[1]+a*t[1]+b*n[1]];
+}
+/* first intersection of track circle with layer circle radius r */
+function hitAtRadius(st,r){
+  const t=[Math.cos(st.phi0),Math.sin(st.phi0)],n=[-Math.sin(st.phi0),Math.cos(st.phi0)];
+  const P0=[st.d0*n[0],st.d0*n[1]];
+  if(Math.abs(st.kappa)<1e-9){
+    if(r<Math.abs(st.d0))return null;
+    const s=Math.sqrt(r*r-st.d0*st.d0);
+    const x=P0[0]+s*t[0],y=P0[1]+s*t[1];
+    return{x:x,y:y,phi:Math.atan2(y,x),s:s,psi:st.phi0};
+  }
+  const C=[P0[0]+n[0]/st.kappa,P0[1]+n[1]/st.kappa],R=1/Math.abs(st.kappa);
+  const d=Math.hypot(C[0],C[1]);
+  if(d<1e-12||r>d+R||r<Math.abs(d-R))return null;
+  const a=(r*r-R*R+d*d)/(2*d),h2=r*r-a*a;if(h2<0)return null;
+  const h=Math.sqrt(h2),base=[a*C[0]/d,a*C[1]/d],perp=[-C[1]/d,C[0]/d];
+  let best=null;
+  for(const sgn of[1,-1]){
+    const x=base[0]+sgn*h*perp[0],y=base[1]+sgn*h*perp[1];
+    const rad=[(x-C[0])/R,(y-C[1])/R];
+    const dir=Math.sign(st.kappa)>0?[-rad[1],rad[0]]:[rad[1],-rad[0]];
+    let s=wrapPi(Math.atan2(dir[1],dir[0])-st.phi0)/st.kappa;
+    const period=2*Math.PI/Math.abs(st.kappa);
+    while(s<=1e-9)s+=period;
+    if(!best||s<best.s)best={x:x,y:y,phi:Math.atan2(y,x),s:s,psi:Math.atan2(dir[1],dir[0])};
+  }
+  return best;
+}
+function curvatureFromPT(pT,B,charge){return charge*0.3*B/pT;}
+function pTFromCurvature(kappa,B){return 0.3*B/Math.abs(kappa);}
+function layerRadii(n){const out=[];for(let i=0;i<n;i++)out.push(0.05+1.0*Math.pow(n===1?1:i/(n-1),1.15));return out;}
+
+/* ---------- hit generation (with multiple-scattering kinks) ---------- */
+function scatteringTheta(pT,materialPct){
+  const mat=(materialPct==null?0:materialPct)/100;
+  if(mat<=0)return 0;
+  return Math.max((0.0136/pT)*Math.sqrt(mat)*(1+0.038*Math.log(mat)),0);
+}
+/* global {d0,phi0,kappa} from a point + direction + curvature */
+function globalFromPointDir(P,psi,kappa){
+  if(Math.abs(kappa)<1e-9){
+    const n=[-Math.sin(psi),Math.cos(psi)];
+    return{d0:P[0]*n[0]+P[1]*n[1],phi0:psi,kappa:kappa};
+  }
+  const n=[-Math.sin(psi),Math.cos(psi)];
+  const C=[P[0]+n[0]/kappa,P[1]+n[1]/kappa],R=1/Math.abs(kappa);
+  const dc=Math.hypot(C[0],C[1]);
+  const P0=dc>1e-12?[C[0]-R*C[0]/dc,C[1]-R*C[1]/dc]:P;
+  const rad=[(P0[0]-C[0])/R,(P0[1]-C[1])/R];
+  const t=kappa>0?[-rad[1],rad[0]]:[rad[1],-rad[0]];
+  const nn=[-t[1],t[0]];
+  return{d0:P0[0]*nn[0]+P0[1]*nn[1],phi0:Math.atan2(t[1],t[0]),kappa:kappa};
+}
+function generateHits(p){
+  const rng=createRng(p.seed==null?42:p.seed);
+  const truth={d0:(p.d0mm||0)/1000,phi0:(p.phi0Deg||0)*Math.PI/180,
+               kappa:curvatureFromPT(p.pT,p.B,p.charge||1)};
+  const sigmaM=(p.sigmaUm==null?20:p.sigmaUm)*1e-6;
+  const theta0=p.noiseless?0:scatteringTheta(p.pT,p.materialPct);
+  const hits=[];
+  let cur=Object.assign({},truth);   /* current smooth segment (changes at kinks) */
+  for(const r of layerRadii(p.nLayers||12)){
+    const h=hitAtRadius(cur,r);if(!h)continue;
+    const sigmaPhi=sigmaM/r;
+    const phiMeas=h.phi+(p.noiseless?0:gauss(rng)*sigmaPhi);
+    hits.push({r:r,phiTrue:h.phi,phi:phiMeas,sigmaPhi:sigmaPhi,
+               x:r*Math.cos(phiMeas),y:r*Math.sin(phiMeas),xTrue:h.x,yTrue:h.y,s:h.s});
+    if(theta0>0){  /* scatter at this layer: direction kink, kappa unchanged */
+      const psi=h.psi+gauss(rng)*theta0;
+      cur=globalFromPointDir([h.x,h.y],psi,truth.kappa);
+    }
+  }
+  return{truth:truth,hits:hits,theta0:theta0};
+}
+
+/* ---------- triplet seed: circle through first/middle/last hits ---------- */
+function seedFromHits(hits){
+  const p1=hits[0],p2=hits[Math.floor(hits.length/2)],p3=hits[hits.length-1];
+  const d=2*((p2.x-p1.x)*(p3.y-p1.y)-(p2.y-p1.y)*(p3.x-p1.x));
+  if(Math.abs(d)<1e-14)return{d0:0,phi0:Math.atan2(p3.y-p1.y,p3.x-p1.x),kappa:1e-6};
+  const s1=p1.x*p1.x+p1.y*p1.y,s2=p2.x*p2.x+p2.y*p2.y,s3=p3.x*p3.x+p3.y*p3.y;
+  const cx=((s2-s1)*(p3.y-p1.y)-(s3-s1)*(p2.y-p1.y))/d;
+  const cy=((p2.x-p1.x)*(s3-s1)-(p3.x-p1.x)*(s2-s1))/d;
+  const R=Math.hypot(p1.x-cx,p1.y-cy);
+  const cross=(p2.x-p1.x)*(p3.y-p2.y)-(p2.y-p1.y)*(p3.x-p2.x);
+  const kappa=(cross>=0?1:-1)/R;
+  const dc=Math.hypot(cx,cy);
+  const P0=dc>1e-12?[cx-R*cx/dc,cy-R*cy/dc]:[p1.x,p1.y];
+  const rad=[(P0[0]-cx)/R,(P0[1]-cy)/R];
+  const t=kappa>0?[-rad[1],rad[0]]:[rad[1],-rad[0]];
+  const n=[-t[1],t[0]];
+  return{d0:P0[0]*n[0]+P0[1]*n[1],phi0:Math.atan2(t[1],t[0]),kappa:kappa};
+}
+
+/* ---------- Kalman filter with state at each detector surface ----------
+   Local state x = (phi, psi, kappa): azimuth of the hit, direction angle,
+   curvature. Propagation between cylinders is exact circle geometry
+   (Jacobian by finite differences); multiple scattering adds process
+   noise theta0^2 to psi at each layer. Measurement: phi, H = (1,0,0). */
+function propagateLocal(x,rFrom,rTo){
+  const P=[rFrom*Math.cos(x[0]),rFrom*Math.sin(x[0])];
+  const g=globalFromPointDir(P,x[1],x[2]);
+  const h=hitAtRadius(g,rTo);
+  if(!h)return null;
+  return[h.phi,h.psi,x[2]];
+}
+function localJacobian(x,rFrom,rTo){
+  const steps=[1e-7,1e-7,1e-7],F=[[0,0,0],[0,0,0],[0,0,1]];
+  for(let j=0;j<3;j++){
+    const xp=x.slice(),xm=x.slice();xp[j]+=steps[j];xm[j]-=steps[j];
+    const yp=propagateLocal(xp,rFrom,rTo),ym=propagateLocal(xm,rFrom,rTo);
+    if(!yp||!ym)continue;
+    for(let i=0;i<3;i++)F[i][j]=wrapPi(yp[i]-ym[i])/(2*steps[j]);
+  }
+  F[2]=[0,0,1];
+  return F;
+}
+function mat3Mul(A,B){const C=[[0,0,0],[0,0,0],[0,0,0]];
+  for(let i=0;i<3;i++)for(let j=0;j<3;j++){let v=0;for(let k=0;k<3;k++)v+=A[i][k]*B[k][j];C[i][j]=v;}return C;}
+function mat3T(A){return[[A[0][0],A[1][0],A[2][0]],[A[0][1],A[1][1],A[2][1]],[A[0][2],A[1][2],A[2][2]]];}
+function mat3Inv(A){
+  const[a,b,c]=A[0],[d,e,f]=A[1],[g,h,i]=A[2];
+  const A_=e*i-f*h,B_=-(d*i-f*g),C_=d*h-e*g,det=a*A_+b*B_+c*C_;
+  if(Math.abs(det)<1e-300)return[[1,0,0],[0,1,0],[0,0,1]];
+  return[[A_/det,-(b*i-c*h)/det,(b*f-c*e)/det],
+         [B_/det,(a*i-c*g)/det,-(a*f-c*d)/det],
+         [C_/det,-(a*h-b*g)/det,(a*e-b*d)/det]];
+}
+function mat3Vec(A,v){return[0,1,2].map(i=>A[i][0]*v[0]+A[i][1]*v[1]+A[i][2]*v[2]);}
+function wrapStateDiff(v){return[wrapPi(v[0]),wrapPi(v[1]),v[2]];}
+
+function kalmanFit(hits,opts){
+  opts=opts||{};
+  const theta0=opts.theta0||0;
+  const seedState=opts.seedState?Object.assign({},opts.seedState):seedFromHits(hits);
+  let globalEst=Object.assign({},seedState);
+  let P=null,history=[],chi2=0;
+  const passes=opts.passes||3;
+  for(let pass=0;pass<passes;pass++){
+    const h0=hitAtRadius(globalEst,hits[0].r);
+    let x=[h0?h0.phi:hits[0].phi,h0?h0.psi:globalEst.phi0,globalEst.kappa];
+    P=[[1e-4,0,0],[0,2.5e-3,0],[0,0,Math.pow(0.5*Math.abs(x[2])+0.02,2)]];
+    if(pass===0)history=[];
+    chi2=0;
+    const store=[];                      /* per-layer states for the RTS smoother */
+    for(let i=0;i<hits.length;i++){
+      const hit=hits[i];
+      let F=null;
+      if(i>0){
+        F=localJacobian(x,hits[i-1].r,hit.r);
+        const xn=propagateLocal(x,hits[i-1].r,hit.r);
+        if(xn)x=xn;
+        P=mat3Mul(mat3Mul(F,P),mat3T(F));
+        P[1][1]+=theta0*theta0;          /* scattering kink at previous layer */
+      }
+      const xPred=x.slice(),PPred=P.map(r=>r.slice());
+      const innov=wrapPi(hit.phi-x[0]);
+      const R=hit.sigmaPhi*hit.sigmaPhi;
+      const S=P[0][0]+R;
+      const K=[P[0][0]/S,P[1][0]/S,P[2][0]/S];
+      x=[x[0]+K[0]*innov,x[1]+K[1]*innov,x[2]+K[2]*innov];
+      const Pn=[[0,0,0],[0,0,0],[0,0,0]];
+      for(let a=0;a<3;a++)for(let b=0;b<3;b++)Pn[a][b]=P[a][b]-K[a]*P[0][b];
+      for(let a=0;a<3;a++)for(let b=a+1;b<3;b++){const v=0.5*(Pn[a][b]+Pn[b][a]);Pn[a][b]=v;Pn[b][a]=v;}
+      P=Pn;
+      chi2+=innov*innov/S;               /* innovation chi2 */
+      store.push({xPred:xPred,PPred:PPred,xFilt:x.slice(),PFilt:P.map(r=>r.slice()),F:F});
+      if(pass===0)history.push({r:hit.r,kappa:x[2],sigmaKappa:Math.sqrt(Math.max(P[2][2],0))});
+    }
+    /* Rauch-Tung-Striebel smoother: smoothed state at the FIRST layer
+       (conditioned on all hits) defines d0/phi0/kappa; the filtered state
+       at the last layer would give the last segment's d0, shifted by the
+       accumulated scattering kinks. */
+    let xS=store[store.length-1].xFilt.slice(),PS=store[store.length-1].PFilt.map(r=>r.slice());
+    for(let i=store.length-2;i>=0;i--){
+      const F=store[i+1].F;
+      const G=mat3Mul(mat3Mul(store[i].PFilt,mat3T(F)),mat3Inv(store[i+1].PPred));
+      const dx=wrapStateDiff([xS[0]-store[i+1].xPred[0],xS[1]-store[i+1].xPred[1],xS[2]-store[i+1].xPred[2]]);
+      const corr=mat3Vec(G,dx);
+      xS=[store[i].xFilt[0]+corr[0],store[i].xFilt[1]+corr[1],store[i].xFilt[2]+corr[2]];
+      const dP=[[0,0,0],[0,0,0],[0,0,0]];
+      for(let a=0;a<3;a++)for(let b=0;b<3;b++)dP[a][b]=PS[a][b]-store[i+1].PPred[a][b];
+      const add=mat3Mul(mat3Mul(G,dP),mat3T(G));
+      PS=store[i].PFilt.map((row,a)=>row.map((v,b)=>v+add[a][b]));
+    }
+    x=xS;P=PS;
+    /* convert smoothed first-layer state + covariance to global parameters */
+    const rLast=hits[0].r;
+    const toGlobal=xx=>{const g=globalFromPointDir([rLast*Math.cos(xx[0]),rLast*Math.sin(xx[0])],xx[1],xx[2]);
+                        return[g.d0,g.phi0,g.kappa];};
+    const gv=toGlobal(x);
+    globalEst={d0:gv[0],phi0:gv[1],kappa:gv[2]};
+    if(pass===passes-1){
+      const steps=[1e-7,1e-7,1e-7],G=[[0,0,0],[0,0,0],[0,0,0]];
+      for(let j=0;j<3;j++){
+        const xp=x.slice(),xm=x.slice();xp[j]+=steps[j];xm[j]-=steps[j];
+        const yp=toGlobal(xp),ym=toGlobal(xm);
+        for(let i=0;i<3;i++)G[i][j]=(i===1?wrapPi(yp[i]-ym[i]):yp[i]-ym[i])/(2*steps[j]);
+      }
+      P=mat3Mul(mat3Mul(G,P),mat3T(G));
+    }
+  }
+  const st=globalEst;
+  const sigma={d0:Math.sqrt(Math.max(P[0][0],0)),phi0:Math.sqrt(Math.max(P[1][1],0)),
+               kappa:Math.sqrt(Math.max(P[2][2],0))};
+  const residuals=[],pulls=[];
+  for(const hit of hits){
+    const pred=hitAtRadius(st,hit.r);
+    const res=pred?wrapPi(hit.phi-pred.phi):0;
+    residuals.push(res*hit.r*1e6);
+    pulls.push(res/hit.sigmaPhi);
+  }
+  return{state:st,cov:P,sigma:sigma,chi2:chi2,dof:Math.max(hits.length-3,1),
+         residuals:residuals,pulls:pulls,history:history,seedState:seedState};
+}
+
+function simulate(p){
+  const gen=generateHits(p);
+  const theta0=gen.theta0;
+  const fit=kalmanFit(gen.hits,{theta0:theta0});
+  fit.pT=pTFromCurvature(fit.state.kappa,p.B);
+  fit.sigmaPT=fit.pT*fit.sigma.kappa/Math.abs(fit.state.kappa);
+  fit.chargeFit=Math.sign(fit.state.kappa);
+  return{params:p,truth:gen.truth,hits:gen.hits,fit:fit,theta0:theta0};
+}
+
+/* ---------- UI ---------- */
+const $=id=>document.getElementById(id);
+const state={charge:-1,result:null};
+function readParams(){
+  return{pT:Math.pow(10,parseFloat($('pT').value)),B:parseFloat($('B').value),
+    charge:state.charge,d0mm:parseFloat($('d0').value),phi0Deg:parseFloat($('phi').value),
+    nLayers:parseInt($('n').value,10),sigmaUm:parseFloat($('sig').value),
+    materialPct:parseFloat($('mat').value),seed:parseInt($('seed').value,10)||0};
+}
+function fmt(x,d){return isFinite(x)?x.toFixed(d):'—';}
+function draw(){
+  const res=state.result;if(!res)return;
+  const cv=$('cv'),ctx=cv&&cv.getContext?cv.getContext('2d'):null;
+  if(ctx){
+    const W=cv.width,H=cv.height,cx=W/2,cy=H/2,scale=Math.min(W,H)/2/1.18;
+    ctx.clearRect(0,0,W,H);
+    ctx.strokeStyle='#2a3560';ctx.lineWidth=1;
+    for(const hit of res.hits){ctx.beginPath();ctx.arc(cx,cy,hit.r*scale,0,2*Math.PI);ctx.stroke();}
+    ctx.strokeStyle='#9aa7c7';ctx.beginPath();
+    ctx.moveTo(cx-8,cy);ctx.lineTo(cx+8,cy);ctx.moveTo(cx,cy-8);ctx.lineTo(cx,cy+8);ctx.stroke();
+    const drawTrack=(st,color,width)=>{
+      ctx.strokeStyle=color;ctx.lineWidth=width;ctx.beginPath();let started=false;
+      for(let s=-0.05;s<=1.6;s+=0.01){
+        const pt=trackPoint(st,s),x=cx+pt[0]*scale,y=cy-pt[1]*scale;
+        if(Math.hypot(pt[0],pt[1])>1.16){if(started&&s>0.2)break;else continue;}
+        if(!started){ctx.moveTo(x,y);started=true;}else ctx.lineTo(x,y);
+      }
+      ctx.stroke();
+    };
+    drawTrack(res.truth,'#4dd0e1',2.5);
+    drawTrack(res.fit.state,'#ffb347',2);
+    for(const hit of res.hits){
+      const x=cx+hit.x*scale,y=cy-hit.y*scale;
+      const tx=-Math.sin(hit.phi),ty=-Math.cos(hit.phi); /* tangential dir (screen) */
+      const bar=Math.max(4,hit.sigmaPhi*hit.r*scale*400);
+      ctx.strokeStyle='rgba(255,123,114,.75)';ctx.lineWidth=1.5;ctx.beginPath();
+      ctx.moveTo(x-tx*bar,y-ty*bar);ctx.lineTo(x+tx*bar,y+ty*bar);ctx.stroke();
+      ctx.fillStyle='#ff7b72';ctx.beginPath();ctx.arc(x,y,3.4,0,2*Math.PI);ctx.fill();
+    }
+    ctx.fillStyle='#9aa7c7';ctx.font='12px system-ui';
+    ctx.fillText('r = 1.05 m 外層',cx+1.05*scale-86,cy-6);
+  }
+  const cv2=$('cvRes'),c2=cv2&&cv2.getContext?cv2.getContext('2d'):null;
+  if(c2){
+    const W=cv2.width,H=cv2.height;c2.clearRect(0,0,W,H);
+    const pulls=res.fit.pulls,mx=Math.max(3.5,...pulls.map(Math.abs));
+    const y0=H/2,ys=(H/2-18)/mx;
+    c2.strokeStyle='#2a3560';
+    for(const g of[-3,-2,-1,0,1,2,3]){c2.beginPath();c2.moveTo(34,y0-g*ys);c2.lineTo(W-8,y0-g*ys);c2.stroke();
+      c2.fillStyle='#9aa7c7';c2.font='11px system-ui';c2.fillText(String(g),12,y0-g*ys+4);}
+    const bw=(W-50)/pulls.length;
+    pulls.forEach((p,i)=>{
+      c2.fillStyle=Math.abs(p)>3?'#ff7b72':'#4dd0e1';
+      const h=p*ys;c2.fillRect(38+i*bw+2,Math.min(y0,y0-h),bw-4,Math.abs(h));
+    });
+    c2.fillStyle='#9aa7c7';c2.fillText('pull（逐層）',38,16);
+  }
+}
+function render(){
+  const p=readParams();
+  $('v-pT').textContent=fmt(p.pT,p.pT<10?2:1)+' GeV/c';
+  $('v-B').textContent=fmt(p.B,1)+' T';
+  $('v-q').textContent=(p.charge>0?'+1':'−1');
+  $('v-d0').textContent=fmt(p.d0mm,2)+' mm';
+  $('v-phi').textContent=fmt(p.phi0Deg,0)+'°';
+  $('v-n').textContent=p.nLayers+' 層';
+  $('v-sig').textContent=fmt(p.sigmaUm,0)+' μm';
+  $('v-mat').textContent=fmt(p.materialPct,1)+' % X0';
+  $('qPlus').classList.toggle('on',state.charge>0);
+  $('qMinus').classList.toggle('on',state.charge<0);
+  const res=simulate(p);state.result=res;
+  const f=res.fit,t=res.truth;
+  const card=(k,v,tt)=>'<div class="stat"><div class="k">'+k+'</div><div class="v">'+v+'</div><div class="t">'+tt+'</div></div>';
+  $('stats').innerHTML=
+    card('擬合 pT',fmt(f.pT,3)+' GeV/c','真值 '+fmt(p.pT,3)+'，σ(pT)/pT = '+fmt(100*f.sigmaPT/f.pT,2)+'%')+
+    card('擬合曲率 κ',fmt(f.state.kappa,5)+' /m','真值 '+fmt(t.kappa,5)+'，σ(κ) = '+f.sigma.kappa.toExponential(2))+
+    card('碰撞參數 d0',fmt(f.state.d0*1000,3)+' mm','真值 '+fmt(t.d0*1000,3)+' mm，σ(d0) = '+fmt(f.sigma.d0*1e6,1)+' μm')+
+    card('方向 φ0',fmt(f.state.phi0*180/Math.PI,3)+'°','真值 '+fmt(t.phi0*180/Math.PI,3)+'°，σ(φ0) = '+fmt(f.sigma.phi0*1000,3)+' mrad')+
+    card('χ² / dof',fmt(f.chi2,1)+' / '+f.dof,'= '+fmt(f.chi2/f.dof,2)+'（≈1 為佳）')+
+    card('電荷判定',f.chargeFit>0?'+1':'−1','真值 '+(p.charge>0?'+1':'−1')+(f.chargeFit===p.charge?'，正確':'，誤判！'));
+  const pullK=(f.state.kappa-t.kappa)/f.sigma.kappa;
+  $('verdict').textContent='曲率 pull = (κ擬合 − κ真值)/σ(κ) = '+fmt(pullK,2)+
+    '；多重散射 θ0 ≈ '+fmt(res.theta0*1000,3)+' mrad/層。'+
+    (p.pT>=50?'高 pT 時弧線極直，σ(pT)/pT 隨 pT 線性惡化——這是對撞機動量解析度的基本限制。':
+     p.pT<=2?'低 pT 時曲率大、動量量得準，但多重散射相對更重要。':
+     '試著把 σhit 調大或減少層數，觀察 σ(κ) 如何變差；換隨機種子可看 pull 的統計漲落。');
+  const tb=$('tbl').querySelector('tbody');
+  tb.innerHTML=res.hits.map((h,i)=>{
+    const hist=f.history[i];
+    return '<tr><td>第 '+(i+1)+' 層</td><td>'+fmt(h.r,3)+'</td><td>'+fmt(f.residuals[i],1)+
+      '</td><td>'+fmt(f.pulls[i],2)+'</td><td>'+(hist?fmt(100*hist.sigmaKappa/Math.abs(f.state.kappa),2)+'%':'—')+'</td></tr>';
+  }).join('');
+  draw();
+}
+const presets={
+  muon:{pT:1,B:2,d0:0.3,phi:35,n:12,sig:20,mat:1,charge:-1},
+  soft:{pT:0,phi:20,d0:0,B:2,n:12,sig:20,mat:1,charge:1},
+  displaced:{pT:0.7,phi:-30,d0:1.8,B:3.8,n:12,sig:15,mat:0.5,charge:1},
+  stiff:{pT:2,phi:60,d0:0.05,B:2,n:14,sig:10,mat:1,charge:-1}
+};
+document.querySelectorAll('[data-preset]').forEach(btn=>{
+  btn.addEventListener('click',()=>{
+    const pr=presets[btn.getAttribute('data-preset')];if(!pr)return;
+    for(const k of['pT','B','d0','phi','n','sig','mat'])if(pr[k]!=null)$(k).value=pr[k];
+    state.charge=pr.charge;render();
+  });
+});
+$('qPlus').addEventListener('click',()=>{state.charge=1;render();});
+$('qMinus').addEventListener('click',()=>{state.charge=-1;render();});
+$('reseed').addEventListener('click',()=>{$('seed').value=(parseInt($('seed').value,10)||0)+1;render();});
+['pT','B','d0','phi','n','sig','mat','seed'].forEach(id=>$(id).addEventListener('input',render));
+render();
+
+window.__app={createRng:createRng,gauss:gauss,wrapPi:wrapPi,trackPoint:trackPoint,
+  hitAtRadius:hitAtRadius,curvatureFromPT:curvatureFromPT,pTFromCurvature:pTFromCurvature,
+  layerRadii:layerRadii,generateHits:generateHits,seedFromHits:seedFromHits,
+  scatteringTheta:scatteringTheta,globalFromPointDir:globalFromPointDir,propagateLocal:propagateLocal,
+  kalmanFit:kalmanFit,simulate:simulate,state:state};
+</script>
+</body>
+</html>
